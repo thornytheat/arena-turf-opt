@@ -1,0 +1,61 @@
+{
+  "default_epoch": "epoch-2026-q4-v1",
+  "feature_order": [
+    "sand_mesh_mm",
+    "felt_ratio_pct",
+    "moisture_pct",
+    "rebound_kn",
+    "shear_mpa",
+    "drain_mmh"
+  ],
+  "scaler_baselines": {
+    "sand_mesh_mm": {"median": 0.24, "scale": 0.06, "min_valid": 0.08, "max_valid": 0.85},
+    "felt_ratio_pct": {"median": 4.2, "scale": 1.1, "min_valid": 0.0, "max_valid": 14.0},
+    "moisture_pct": {"median": 13.5, "scale": 2.4, "min_valid": 2.0, "max_valid": 35.0},
+    "rebound_kn": {"median": 68.0, "scale": 12.5, "min_valid": 15.0, "max_valid": 180.0},
+    "shear_mpa": {"median": 0.42, "scale": 0.09, "min_valid": 0.05, "max_valid": 1.4},
+    "drain_mmh": {"median": 48.0, "scale": 14.0, "min_valid": 2.0, "max_valid": 160.0}
+  },
+  "initial_weights": {
+    "sand_mesh_mm": -0.22,
+    "felt_ratio_pct": 0.46,
+    "moisture_pct": 0.31,
+    "rebound_kn": 0.58,
+    "shear_mpa": 0.44,
+    "drain_mmh": 0.27
+  },
+  "l2_lambda": 0.015,
+  "learning_rate": 0.08,
+  "clip_norm": 2.5,
+  "sentinel_values": [-999.0, -9999.0, 99999.0],
+  "catalog_mixes": [
+    {
+      "mix_id": "mix-baltic-fine-42",
+      "label": "高纯海砂 0.22mm + 长纤聚酯毛毡 4.2%",
+      "sand_mesh_mm": 0.22,
+      "felt_ratio_pct": 4.2,
+      "target_moisture_pct": 13.2
+    },
+    {
+      "mix_id": "mix-coastal-balanced-38",
+      "label": "标准海砂 0.25mm + 混纺毛毡 3.8%",
+      "sand_mesh_mm": 0.25,
+      "felt_ratio_pct": 3.8,
+      "target_moisture_pct": 14.0
+    },
+    {
+      "mix_id": "mix-jump-pro-50",
+      "label": "五星障碍级硅质海砂 0.21mm + 高弹毛毡 5.0%",
+      "sand_mesh_mm": 0.21,
+      "felt_ratio_pct": 5.0,
+      "target_moisture_pct": 12.8
+    },
+    {
+      "mix_id": "mix-dressage-soft-46",
+      "label": "盛装舞步级海砂 0.23mm + 柔韧毛毡 4.6%",
+      "sand_mesh_mm": 0.23,
+      "felt_ratio_pct": 4.6,
+      "target_moisture_pct": 14.8
+    }
+  ]
+}

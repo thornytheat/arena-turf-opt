@@ -1,0 +1,14 @@
+{
+  "waterlog_moisture_pct": 24.5,
+  "waterlog_min_drain_mmh": 14.0,
+  "compaction_shear_max_mpa": 1.05,
+  "drop_hammer_spike_kn": 135.0,
+  "csi5_rebound_ceiling_kn": 168.0,
+  "csi5_min_drain_mmh": 28.0,
+  "csi5_max_moisture_pct": 19.0,
+  "csi5_min_trust_floor": 0.72,
+  "quarantine_trust_weight": 0.0,
+  "damped_trust_weight": 0.18,
+  "normal_trust_weight": 1.0,
+  "protected_event_tiers": ["CSI5_STAR", "CHAMPIONSHIP_FINAL"]
+}

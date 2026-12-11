@@ -1,0 +1,2 @@
+# Zero third-party dependencies: runs strictly on the Python 3.11 standard library.
+# Install nothing; execute directly with PYTHONPATH=src python3 -m arena_turf_opt

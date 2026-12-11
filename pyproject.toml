@@ -1,0 +1,15 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "arena-turf-opt"
+version = "0.1.0"
+description = "Equestrian arena sea-sand and polyester-felt footing mix ranking with deterministic micro-batch shard reduction"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
