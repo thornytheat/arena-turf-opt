@@ -21,9 +21,11 @@ from .contracts import (
     VaultStateSnapshot,
 )
 
+ReplayBatch = Mapping[str, Any]
+ReplayRebuild = Mapping[str, Any]
 ReplayCallback = Callable[
-    [RuleEpochSpec, list[dict[str, Any]]],
-    tuple[Mapping[str, float], int, Sequence[str]],
+    [RuleEpochSpec, Sequence[ReplayBatch]],
+    ReplayRebuild,
 ]
 
 _DDL = (
@@ -47,6 +49,9 @@ _DDL = (
     "retracted_reason TEXT, created_at REAL NOT NULL, "
     "FOREIGN KEY (epoch_id) REFERENCES rule_epochs(epoch_id));"
     "CREATE INDEX IF NOT EXISTS idx_contrib_epoch_shard ON shard_contributions(epoch_id, shard_id, status);"
+    "CREATE TABLE IF NOT EXISTS shard_retractions ("
+    "epoch_id TEXT NOT NULL, shard_id TEXT NOT NULL, reason TEXT NOT NULL, created_at REAL NOT NULL, "
+    "PRIMARY KEY (epoch_id, shard_id), FOREIGN KEY (epoch_id) REFERENCES rule_epochs(epoch_id));"
 )
 
 
@@ -167,6 +172,28 @@ class EquineVaultService:
         with self._lock:
             return self._latest_ckpt_unlocked(epoch_id)
 
+    def get_retracted_shards(self, epoch_id: str | None = None) -> frozenset[str]:
+        """Return shard ids currently withdrawn.
+
+        The ``shard_retractions`` registry records the withdrawal at its linearization
+        point even when no contribution rows exist yet (e.g. a retract racing ahead of
+        concurrent reports); RETRACTED contribution rows cover the ledger trail.
+        """
+        with self._lock:
+            if epoch_id is None:
+                rows = self._conn.execute(
+                    "SELECT shard_id FROM shard_retractions "
+                    "UNION SELECT DISTINCT shard_id FROM shard_contributions WHERE status='RETRACTED'"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT shard_id FROM shard_retractions WHERE epoch_id=? "
+                    "UNION SELECT DISTINCT shard_id FROM shard_contributions "
+                    "WHERE status='RETRACTED' AND epoch_id=?",
+                    (epoch_id, epoch_id),
+                ).fetchall()
+            return frozenset(str(row[0]) for row in rows)
+
     def check_batch_receipt(self, batch_id: str, payload_digest: str) -> BatchReceipt | None:
         with self._lock:
             row = self._conn.execute("SELECT * FROM batch_receipts WHERE batch_id=?", (batch_id,)).fetchone()
@@ -237,39 +264,107 @@ class EquineVaultService:
     ) -> RetractionResult:
         now = time.time()
         with self._lock:
+            try:
+                return self._retract_shard_locked(shard_id, reason, replay_fn, now)
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def _retract_shard_locked(
+        self, shard_id: str, reason: str, replay_fn: ReplayCallback | None, now: float
+    ) -> RetractionResult:
             active_spec = self.get_active_rule_epoch()
             if active_spec is None:
                 raise RuntimeError("No active rule epoch found in vault")
+            epoch_id = active_spec.epoch_id
             latest = self._latest_ckpt_unlocked()
             prev_ver = latest.version if latest is not None else 0
+
+            # Durable withdrawal intent at the retraction linearization point. This must
+            # exist even if no contribution rows for the shard have been committed yet.
+            self._conn.execute(
+                "INSERT INTO shard_retractions (epoch_id, shard_id, reason, created_at) "
+                "VALUES (?,?,?,?) ON CONFLICT(epoch_id, shard_id) DO UPDATE SET "
+                "reason=excluded.reason, created_at=excluded.created_at",
+                (epoch_id, shard_id, reason, now),
+            )
+
             cur = self._conn.execute(
                 "UPDATE shard_contributions SET status='RETRACTED', retracted_reason=? "
                 "WHERE epoch_id=? AND shard_id=? AND status='ACTIVE'",
-                (reason, active_spec.epoch_id, shard_id),
+                (reason, epoch_id, shard_id),
             )
             retracted_entries = int(cur.rowcount)
+
+            # Reconstruct the ordered batch history. Every ledger batch gets one descriptor
+            # in commit order; its records are the union of its still-ACTIVE contribution
+            # rows, so every retracted shard (including earlier retractions) is excluded.
+            # Batches whose contributions were all withdrawn still appear with an empty
+            # record list so their receipts can be rebuilt as empty counterfactual batches.
             rows = self._conn.execute(
-                "SELECT shard_id, records_json FROM shard_contributions WHERE epoch_id=? AND status='ACTIVE' ORDER BY id ASC",
-                (active_spec.epoch_id,),
+                "SELECT batch_id, shard_id, records_json, status FROM shard_contributions "
+                "WHERE epoch_id=? ORDER BY id ASC",
+                (epoch_id,),
             ).fetchall()
-            remaining_records: list[dict[str, Any]] = []
+            replay_batches: list[dict[str, Any]] = []
+            batch_index: dict[str, dict[str, Any]] = {}
             remaining_shards: set[str] = set()
-            for r in rows:
-                remaining_shards.add(str(r["shard_id"]))
-                remaining_records.extend(json.loads(r["records_json"]))
-            if replay_fn is not None and remaining_records:
-                recomputed_w, step_count, shards_after = replay_fn(active_spec, remaining_records)
-                shards_sorted = sorted(set(shards_after))
+            for row in rows:
+                bid = str(row["batch_id"])
+                sid = str(row["shard_id"])
+                batch = batch_index.get(bid)
+                if batch is None:
+                    batch = {"batch_id": bid, "records": []}
+                    batch_index[bid] = batch
+                    replay_batches.append(batch)
+                if row["status"] != "ACTIVE":
+                    continue
+                remaining_shards.add(sid)
+                try:
+                    batch["records"].extend(json.loads(row["records_json"]))
+                except (TypeError, json.JSONDecodeError):
+                    # A corrupt ledger payload must not block the retraction audit trail.
+                    continue
+            del rows
+
+            batch_responses: dict[str, Mapping[str, Any]] = {}
+            quarantined_shards: tuple[str, ...] = ()
+            if replay_fn is not None and replay_batches:
+                rebuild = replay_fn(active_spec, replay_batches) or {}
+                recomputed_w = {k: float(rebuild["weights"][k]) for k in FEATURE_FIELDS}
+                step_count = int(rebuild.get("step_count", 0))
+                rebuilt_shards = tuple(str(s) for s in rebuild.get("shards") or ())
+                shards_sorted = sorted(set(rebuilt_shards) | remaining_shards)
+                batch_responses = dict(rebuild.get("batch_responses") or {})
+                quarantined_shards = tuple(
+                    sorted({str(s) for s in (rebuild.get("quarantined_shards") or ())})
+                )
             else:
-                recomputed_w, step_count, shards_sorted = dict(active_spec.initial_weights), 0, sorted(remaining_shards)
+                recomputed_w = dict(active_spec.initial_weights)
+                step_count = 0
+                shards_sorted = sorted(remaining_shards)
+
             snap = self._insert_ckpt_unlocked(
-                active_spec.epoch_id, recomputed_w, step_count, shards_sorted,
+                epoch_id, recomputed_w, step_count, shards_sorted,
                 prev_ver or None, f"retract:{shard_id}:{reason}", now,
             )
+
+            # Replace every stale pre-retraction receipt payload with the rebuilt
+            # never-reported equivalent. Retrying an old batch_id with the same digest
+            # then serves the valid post-retraction ranking instead of the voided one.
+            for bid, payload in batch_responses.items():
+                refreshed = dict(payload)
+                refreshed["checkpoint_version"] = snap.version
+                self._conn.execute(
+                    "UPDATE batch_receipts SET response_json=?, status='REBUILT_AFTER_RETRACTION', "
+                    "checkpoint_version=? WHERE batch_id=? AND epoch_id=?",
+                    (json.dumps(refreshed, sort_keys=True), snap.version, str(bid), epoch_id),
+                )
             self._conn.commit()
             return RetractionResult(
-                shard_id, active_spec.epoch_id, retracted_entries, prev_ver,
+                shard_id, epoch_id, retracted_entries, prev_ver,
                 snap.version, tuple(shards_sorted), snap.weights, reason,
+                quarantined_shards,
             )
 
     def vault_state(self, limit_receipts: int = 20) -> VaultStateSnapshot:
@@ -288,7 +383,11 @@ class EquineVaultService:
             )
             retracted = tuple(
                 str(r["shard_id"])
-                for r in self._conn.execute("SELECT DISTINCT shard_id FROM shard_contributions WHERE status='RETRACTED' ORDER BY shard_id").fetchall()
+                for r in self._conn.execute(
+                    "SELECT shard_id FROM shard_retractions "
+                    "UNION SELECT DISTINCT shard_id FROM shard_contributions "
+                    "WHERE status='RETRACTED' ORDER BY shard_id"
+                ).fetchall()
             )
             return VaultStateSnapshot(
                 self._journal_mode, active_id, epochs, self._latest_ckpt_unlocked(), rcpts, retracted

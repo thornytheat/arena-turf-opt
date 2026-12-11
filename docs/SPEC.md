@@ -60,7 +60,7 @@
 
 ### `POST /arena/shards/retract`
 请求体：`{"shard_id": "shard-west-03", "reason": "sensor_recalibration"}`。
-将指定分片置为撤回态并基于剩余有效分片重建一致检查点，返回新检查点版本号与更新后权重。
+将指定分片置为撤回态（持久登记于 `shard_retractions`，并把该分片全部贡献明细标记为 `RETRACTED`），按原批次顺序对剩余有效历史逐批重放，重建与“该分片从未上报”完全一致的权重、隔离结果与各批榜单，返回新检查点版本号、更新后权重、`remaining_shards` 与 `quarantined_shards`。受影响的旧 `batch_id` 以相同载荷重试时返回重建后的有效回执（回执状态 `REBUILT_AFTER_RETRACTION`，响应含 `retraction_rebuilt=true`），不得返回撤回前的作废榜单；撤回生效后新提交批次一律剔除已撤回分片的观测。并发上报与撤回由流水线锁线性化：撤回前已完整提交的批次照常出榜，撤回后的新榜不得混入作废观测。600 条观测的撤回端到端耗时 ≤ 1 秒，`tracemalloc` 峰值内存 ≤ 8 MiB。
 
 ### `POST /arena/rules`
 请求体：

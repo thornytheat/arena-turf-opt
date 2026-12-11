@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -47,6 +48,9 @@ class ArenaTurfPipeline:
     """Facade coordinating feed, rescaling, arbitration, reduction, ranking, vault, and probe."""
 
     def __init__(self, db_path: str = ":memory:") -> None:
+        # Serializes composite rank/retract/epoch operations so concurrent HTTP reports
+        # are linearizable with shard withdrawal (lock ordering: pipeline -> vault).
+        self._op_lock = threading.RLock()
         self._mixes_cfg, self._bounds_cfg = load_default_configs()
         self.feed = PaddockFeedService(default_batch_size=8)
         self.rescaler = SandRescaleService()
@@ -87,49 +91,61 @@ class ArenaTurfPipeline:
         learning_rate: float = 0.08, clip_norm: float = 2.5,
         season_profile: str = "all_weather", activate: bool = True,
     ) -> dict[str, Any]:
-        spec = RuleEpochSpec(epoch_id, weights, l2_lambda, learning_rate, clip_norm, season_profile)
-        ckpt = self.vault.register_rule_epoch(spec, activate=activate)
-        if activate:
-            self.scaler_spec = SandRescaleService.spec_from_config(self._mixes_cfg, rule_epoch=spec.epoch_id)
-            self.ranker.reset_for_epoch(spec, weights=ckpt.weights)
-        return {"epoch_id": spec.epoch_id, "activated": activate, "checkpoint": ckpt.to_dict()}
+        with self._op_lock:
+            spec = RuleEpochSpec(epoch_id, weights, l2_lambda, learning_rate, clip_norm, season_profile)
+            ckpt = self.vault.register_rule_epoch(spec, activate=activate)
+            if activate:
+                self.scaler_spec = SandRescaleService.spec_from_config(self._mixes_cfg, rule_epoch=spec.epoch_id)
+                self.ranker.reset_for_epoch(spec, weights=ckpt.weights)
+            return {"epoch_id": spec.epoch_id, "activated": activate, "checkpoint": ckpt.to_dict()}
 
     def rank_and_commit_batch(
         self, batch_id: str, records: Sequence[PaddockObservation | Mapping[str, Any]],
         rule_epoch: str | None = None, window_start: int | None = None,
         window_end: int | None = None, micro_batch_size: int = 4,
     ) -> dict[str, Any]:
-        target_epoch = rule_epoch or self.ranker.epoch_id
-        if target_epoch != self.ranker.epoch_id:
-            raise EpochMismatchError(f"Batch {batch_id!r} targets {target_epoch!r} != {self.ranker.epoch_id!r}")
-        coerced = self.feed.coerce_observations(records)
-        payload_digest = EquineVaultService.compute_digest({
-            "batch_id": batch_id, "rule_epoch": target_epoch,
-            "window_start": window_start, "window_end": window_end,
-            "records": [r.to_dict() for r in sorted(coerced, key=lambda rec: rec.canonical_key())],
-        })
-        existing = self.vault.check_batch_receipt(batch_id, payload_digest)
-        if existing is not None:
-            return dict(existing.response_payload, idempotent_replay=True)
+        """Serialize a full batch commit against concurrent shard retractions."""
+        with self._op_lock:
+            return self._rank_and_commit_batch(
+                batch_id, records, rule_epoch, window_start, window_end, micro_batch_size
+            )
 
-        window = CuringWindow(window_start, window_end) if (window_start is not None and window_end is not None) else None
-        feed_rep = self.feed.ingest_batch(coerced, window=window, micro_batch_size=micro_batch_size, pad_to_multiple=True)
-        all_samples, rescale_sum = self.rescaler.transform_batch(feed_rep.active_records, self.scaler_spec)
+    def _process_batch(
+        self,
+        batch_id: str,
+        records: Sequence[PaddockObservation | Mapping[str, Any]],
+        target_epoch: str,
+        window: CuringWindow | None,
+        micro_batch_size: int,
+        ranker: BounceRankerService,
+        scaler_spec: ScalerSpec | None = None,
+    ) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
+        """Run feed clipping -> rescale -> arbitration -> reduction -> ranking -> one step.
+
+        The same deterministic path backs live commits and retraction reconstruction,
+        so a rebuilt batch is byte-for-byte the counterfactual batch that would have run
+        had every retracted shard never reported. Micro-batch slicing does not change the
+        accumulated fixed-point gradient or the single normalized optimizer step.
+        """
+        spec = scaler_spec or self.scaler_spec
+        feed_rep = self.feed.ingest_batch(
+            records, window=window, micro_batch_size=micro_batch_size, pad_to_multiple=True
+        )
+        all_samples, rescale_sum = self.rescaler.transform_batch(feed_rep.active_records, spec)
         arb_rep = self.arbiter.arbitrate_batch(feed_rep.active_records, all_samples)
 
         parts = []
         for slc in feed_rep.slices:
-            slc_samples, _ = self.rescaler.transform_batch(slc.records, self.scaler_spec)
+            slc_samples, _ = self.rescaler.transform_batch(slc.records, spec)
             parts.append(self.reducer.reduce_samples(slc_samples, arb_rep))
-            self.ranker.accumulate_micro_batch(slc_samples, arb_rep)
+            ranker.accumulate_micro_batch(slc_samples, arb_rep)
 
         summary = self.reducer.merge_summaries(parts)
-        pre_ranked = self.ranker.rank_candidates(summary)
-        step_res = self.ranker.apply_accumulated_step()
-        post_ranked = self.ranker.rank_candidates(summary)
+        pre_ranked = ranker.rank_candidates(summary)
+        step_res = ranker.apply_accumulated_step()
+        post_ranked = ranker.rank_candidates(summary)
         reconciliation = self.probe.reconcile_ranking_residuals(pre_ranked, post_ranked)
 
-        latest = self.vault.get_latest_checkpoint()
         shard_records: dict[str, list[dict[str, Any]]] = {}
         for rec in feed_rep.active_records:
             shard_records.setdefault(rec.shard_id, []).append(rec.to_dict())
@@ -149,31 +165,93 @@ class ArenaTurfPipeline:
             "reconciliation": reconciliation.to_dict(),
             "moment_summary": {k: v.to_dict() for k, v in summary.feature_snapshots().items()},
         }
+        return response, shard_records
+
+    def _rank_and_commit_batch(
+        self, batch_id: str, records: Sequence[PaddockObservation | Mapping[str, Any]],
+        rule_epoch: str | None = None, window_start: int | None = None,
+        window_end: int | None = None, micro_batch_size: int = 4,
+    ) -> dict[str, Any]:
+        target_epoch = rule_epoch or self.ranker.epoch_id
+        if target_epoch != self.ranker.epoch_id:
+            raise EpochMismatchError(f"Batch {batch_id!r} targets {target_epoch!r} != {self.ranker.epoch_id!r}")
+        coerced = self.feed.coerce_observations(records)
+        payload_digest = EquineVaultService.compute_digest({
+            "batch_id": batch_id, "rule_epoch": target_epoch,
+            "window_start": window_start, "window_end": window_end,
+            "records": [r.to_dict() for r in sorted(coerced, key=lambda rec: rec.canonical_key())],
+        })
+        existing = self.vault.check_batch_receipt(batch_id, payload_digest)
+        if existing is not None:
+            # A receipt refreshed by a retraction already carries the rebuilt valid ranking;
+            # an ordinary receipt carries its original idempotent response.
+            return dict(existing.response_payload, idempotent_replay=True)
+
+        # Once a shard withdrawal is effective, no newly processed batch may admit its
+        # observations even if the request still resends the original payload.
+        retracted_shards = self.vault.get_retracted_shards(target_epoch)
+        if retracted_shards:
+            coerced = [rec for rec in coerced if rec.shard_id not in retracted_shards]
+
+        window = CuringWindow(window_start, window_end) if (window_start is not None and window_end is not None) else None
+        response, shard_records = self._process_batch(
+            batch_id, coerced, target_epoch, window, micro_batch_size, self.ranker
+        )
+
+        latest = self.vault.get_latest_checkpoint()
         _, new_ckpt = self.vault.commit_batch_checkpoint(
             batch_id, payload_digest, target_epoch, latest.version if latest else 0,
-            step_res.weights_after, step_res.step_index, shard_records, response,
+            response["weights"], response["step_index"], shard_records, response,
         )
         response["checkpoint_version"] = new_ckpt.version
         return response
 
-    def _replay_for_retraction(
-        self, epoch_spec: RuleEpochSpec, remaining_records: list[dict[str, Any]]
-    ) -> tuple[Mapping[str, float], int, Sequence[str]]:
-        scaler = SandRescaleService.spec_from_config(self._mixes_cfg, rule_epoch=epoch_spec.epoch_id)
-        feed_rep = self.feed.ingest_batch(remaining_records, micro_batch_size=8)
-        samples, _ = self.rescaler.transform_batch(feed_rep.active_records, scaler)
-        verdicts = self.arbiter.arbitrate_batch(feed_rep.active_records, samples)
-        rebuilt = BounceRankerService(spec=epoch_spec)
-        rebuilt.accumulate_micro_batch(samples, verdicts)
-        step_res = rebuilt.apply_accumulated_step()
-        return step_res.weights_after, step_res.step_index, feed_rep.shards_seen
+    def _replay_history_for_retraction(
+        self, epoch_spec: RuleEpochSpec, replay_batches: Sequence[Mapping[str, Any]]
+    ) -> dict[str, Any]:
+        """Rebuild the checkpoint and per-batch rankings as if withdrawn shards never reported.
+
+        Each stored batch is replayed in ledger commit order as its own optimizer step on a
+        fresh ranker seeded from the epoch initial weights, using the epoch-frozen scaler.
+        The returned per-batch responses refresh the old idempotent receipts so retries of
+        affected batch ids never serve the voided pre-retraction ranking.
+        """
+        scaler_spec = SandRescaleService.spec_from_config(
+            self._mixes_cfg, rule_epoch=epoch_spec.epoch_id
+        )
+        ranker = BounceRankerService(spec=epoch_spec)
+        batch_responses: dict[str, dict[str, Any]] = {}
+        all_shards: set[str] = set()
+        quarantined_shards: set[str] = set()
+
+        for batch_desc in replay_batches:
+            batch_id = str(batch_desc.get("batch_id", ""))
+            batch_records = list(batch_desc.get("records") or [])
+            response, shard_records = self._process_batch(
+                batch_id, batch_records, epoch_spec.epoch_id, None, 4, ranker, scaler_spec
+            )
+            response["retraction_rebuilt"] = True
+            batch_responses[batch_id] = response
+            all_shards.update(shard_records.keys())
+            quarantined_shards.update(response["quarantined_shards"])
+
+        return {
+            "weights": ranker.weights,
+            "step_count": ranker.step_count,
+            "shards": sorted(all_shards),
+            "batch_responses": batch_responses,
+            "quarantined_shards": sorted(quarantined_shards),
+        }
 
     def retract_shard(self, shard_id: str, reason: str = "late_venue_retraction") -> dict[str, Any]:
-        res = self.vault.retract_shard(shard_id, reason=reason, replay_fn=self._replay_for_retraction)
-        ckpt = self.vault.get_latest_checkpoint(res.epoch_id)
-        if ckpt is not None and ckpt.epoch_id == self.ranker.epoch_id:
-            self.ranker.load_weights(ckpt.weights, step_count=ckpt.step_count)
-        return res.to_dict()
+        with self._op_lock:
+            res = self.vault.retract_shard(
+                shard_id, reason=reason, replay_fn=self._replay_history_for_retraction
+            )
+            ckpt = self.vault.get_latest_checkpoint(res.epoch_id)
+            if ckpt is not None and ckpt.epoch_id == self.ranker.epoch_id:
+                self.ranker.load_weights(ckpt.weights, step_count=ckpt.step_count)
+            return res.to_dict()
 
     def run_demo(self) -> dict[str, Any]:
         records = build_sample_paddock_records(count=24, include_csi5=True)

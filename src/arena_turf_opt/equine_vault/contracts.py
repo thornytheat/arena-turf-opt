@@ -71,6 +71,7 @@ class RetractionResult:
     remaining_shards: tuple[str, ...]
     weights: Mapping[str, float]
     reason: str
+    quarantined_shards: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -79,6 +80,7 @@ class RetractionResult:
             "previous_version": self.previous_version, "new_version": self.new_version,
             "remaining_shards": list(self.remaining_shards),
             "weights": dict(self.weights), "reason": self.reason,
+            "quarantined_shards": list(self.quarantined_shards),
         }
 
 
